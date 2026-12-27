@@ -61,6 +61,10 @@ const TAKE_PROFIT_BID = 0.995;
 const CUT_DROP = 0.14; // exit if price falls this far below entry...
 const CUT_FLOOR = 0.78; // ...and under this absolute level
 const MIN_NOTIONAL = 250; // dollars; venue min qty is 5 contracts
+const TRANCHE_NOTIONAL = 450; // build positions in slices: the book is thin,
+// so one large limit order only partially fills and then sits resting;
+// small tranches each cycle walk the depth as it replenishes.
+const MAX_ORDERS_PER_CYCLE = 16;
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -290,6 +294,7 @@ function pickCandidates(instruments, markets, books, now) {
       spread,
       eventId: instrument.event_id ?? '',
       minQty: Number(instrument.min_qty) || 5,
+      priceIncrement: Number(instrument.price_increment) || 0.001,
       cluster: clusterOf(market.symbol, instrument.event_id),
     };
     candidate.score = scoreCandidate(candidate, now);
@@ -322,11 +327,26 @@ function floor2(n) {
 // --- one strategy cycle -------------------------------------------------
 async function cycle(cfg, state) {
   const now = Date.now();
-  const [account, positionDoc, instruments] = await Promise.all([
+  const [account, positionDoc, instruments, orderDoc] = await Promise.all([
     api(cfg, '/v1/account'),
     api(cfg, '/v1/positions'),
     listInstruments(cfg),
+    api(cfg, '/v1/orders?limit=500'),
   ]);
+  // Resting buy orders are committed capital even before they fill; count
+  // their unfilled remainder as deployed so cycles never stack orders
+  // past the target while earlier tranches are still working.
+  const resting = new Map();
+  for (const order of orderDoc.items ?? []) {
+    if (order.side !== 'buy' || order.asset_class !== 'prediction') continue;
+    if (!['accepted', 'open', 'partially_filled', 'pending'].includes(order.status)) continue;
+    const remaining = Number(order.qty) - Number(order.filled_qty ?? 0);
+    if (!(remaining > 0)) continue;
+    const prev = resting.get(order.symbol) ?? { qty: 0, value: 0 };
+    prev.qty += remaining;
+    prev.value += remaining * Number(order.limit_price ?? 0);
+    resting.set(order.symbol, prev);
+  }
   const equity = Number(account.equity);
   const cash = Number(account.cash);
   if (!Number.isFinite(equity) || equity <= 0) throw new Error('equity unavailable');
@@ -388,23 +408,50 @@ async function cycle(cfg, state) {
     log(`  cand ${c.symbol} ask=${c.ask} bid=${c.bid} vol=${Math.round(c.volume24h)} ends=${new Date(c.endsAt).toISOString()} score=${c.score.toFixed(3)}`);
   }
 
-  let openCount = positions.size;
+  // Resting tranches count toward deployed and their clusters.
+  for (const [symbol, rest] of resting) {
+    deployed += rest.value;
+    const cluster = clusterOf(symbol, '');
+    clusterValue.set(cluster, (clusterValue.get(cluster) ?? 0) + rest.value);
+  }
+  const heldSymbols = new Set([...positions.keys(), ...resting.keys()]);
+  let openCount = heldSymbols.size;
+  let ordersThisCycle = 0;
   for (const c of candidates) {
-    if (openCount >= MAX_POSITIONS) break;
+    if (ordersThisCycle >= MAX_ORDERS_PER_CYCLE) break;
+    if (openCount >= MAX_POSITIONS && !heldSymbols.has(c.symbol)) continue;
     if (deployed >= equity * TARGET_DEPLOYED && openCount >= MIN_POSITIONS) break;
-    if (positions.has(c.symbol)) continue;
     // One side per event: never hold YES and NO of the same question.
-    const sameEvent = [...positions.keys()].some((s) => state.entries[s]?.eventId && state.entries[s].eventId === c.eventId);
+    const sameEvent = [...heldSymbols].some(
+      (s) => s !== c.symbol && state.entries[s]?.eventId && state.entries[s].eventId === c.eventId,
+    );
     if (sameEvent) continue;
     const clusterRoom = equity * MAX_CLUSTER_FRAC - (clusterValue.get(c.cluster) ?? 0);
     if (clusterRoom < MIN_NOTIONAL) continue;
-    // Size by score within the caps; the listed universe is small, so
-    // positions run near the cap or the cash would sit idle all week.
+    // Target size by score within the caps; the listed universe is small,
+    // so positions run near the cap or cash would sit idle all week. Buy
+    // only the shortfall versus what is already held plus resting, in
+    // tranches the thin book can actually fill.
     const frac = Math.min(MAX_POSITION_FRAC, 0.03 + 0.008 * Math.min(1, c.score / 3));
-    let notional = Math.min(equity * frac, equity * MAX_ORDER_FRAC, clusterRoom, equity * TARGET_DEPLOYED - deployed + equity * 0.02);
-    notional = Math.min(notional, cash * 0.9);
+    const heldValue =
+      (positions.get(c.symbol)?.qty ?? 0) * c.ask + (resting.get(c.symbol)?.value ?? 0);
+    const shortfall = equity * frac - heldValue;
+    if (shortfall < MIN_NOTIONAL) continue;
+    let notional = Math.min(
+      TRANCHE_NOTIONAL,
+      shortfall,
+      equity * MAX_ORDER_FRAC,
+      clusterRoom,
+      equity * TARGET_DEPLOYED - deployed + equity * 0.02,
+      cash * 0.9,
+    );
     if (notional < MIN_NOTIONAL) continue;
-    const limit = Math.min(0.99, Math.round((c.ask + 0.002) * 1000) / 1000);
+    // Round the limit up to the instrument's own price tick (some
+    // contracts tick in 0.01, others 0.001; off-tick orders are refused).
+    const tick = c.priceIncrement;
+    const rawLimit = c.ask + (tick <= 0.001 ? 0.002 : 0);
+    const limit = Math.min(0.99, Math.ceil(rawLimit / tick - 1e-9) * tick);
+    const limitText = limit.toFixed(tick <= 0.001 ? 3 : 2);
     const qty = Math.max(c.minQty, Math.floor((notional / limit) * 100) / 100);
     try {
       await placeOrder(cfg, state, {
@@ -412,14 +459,17 @@ async function cycle(cfg, state) {
         side: 'buy',
         type: 'limit',
         qty: floor2(qty),
-        limit_price: String(limit),
+        limit_price: limitText,
       });
       const spent = qty * limit;
       deployed += spent;
       clusterValue.set(c.cluster, (clusterValue.get(c.cluster) ?? 0) + spent);
-      openCount += 1;
-      if (!cfg.dryRun) {
-        positions.set(c.symbol, { qty, qtyText: floor2(qty) });
+      ordersThisCycle += 1;
+      if (!heldSymbols.has(c.symbol)) {
+        heldSymbols.add(c.symbol);
+        openCount += 1;
+      }
+      if (!cfg.dryRun && !state.entries[c.symbol]) {
         state.entries[c.symbol] = { entryPrice: limit, qty, eventId: c.eventId, cluster: c.cluster, at: stamp() };
       }
     } catch (err) {
